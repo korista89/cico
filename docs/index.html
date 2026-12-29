@@ -606,9 +606,10 @@ const countBy = (arr, f) => { const m = {}; arr.forEach(x => { [].concat(f(x)).f
 const sortedEntries = m => Object.entries(m).sort((a, b) => b[1] - a[1]);
 const groupBy = (arr, f) => { const m = {}; arr.forEach(x => { const k = f(x); (m[k] = m[k] || []).push(x); }); return m; };
 const LS = {
-  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 저장소 차단 시 무시 */ } },
-  del(k) { try { localStorage.removeItem(k); } catch (e) { /* noop */ } }
+  mem: {}, // 브라우저가 저장소를 막은 경우(시크릿 창·쿠키 차단) 창을 닫을 때까지만 기억
+  get(k, d) { if (k in this.mem) return this.mem[k]; try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); delete this.mem[k]; } catch (e) { this.mem[k] = v; } },
+  del(k) { delete this.mem[k]; try { localStorage.removeItem(k); } catch (e) { /* noop */ } }
 };
 
 /* ---------------- icons ---------------- */
@@ -646,7 +647,8 @@ const ico = (k, cls = '') => `<svg class="${cls}" viewBox="0 0 24 24" fill="none
 /* ---------------- data store ---------------- */
 const COLS = ['settings', 'staff', 'students', 'bir', 'dpr', 't3log', 't3plan', 'consult', 'praise', 'obs', 'teach', 'market', 'meeting', 'tasks', 'fidelity', 'etlp', 'coaching', 'requests', 'kudos', 'budget', 'weekly'];
 const DB = {}; COLS.forEach(c => { DB[c] = []; });
-const DEMO_KEY = 'pbs-demo-v1', QUEUE_KEY = 'pbs-queue-v1', ME_KEY = 'pbs-me-v1', CODE_KEY = 'pbs-code-v1';
+const DEMO_KEY = 'pbs-demo-v1', QUEUE_KEY = 'pbs-queue-v1', ME_KEY = 'pbs-me-v1', CODE_KEY = 'pbs-code-v1', FAILED_KEY = 'pbs-failed-v1';
+const CHUNK = 200; // 한 번에 보내는 기록 수 (대량 복원 시 6분 실행 제한 대비)
 
 const DEFAULT_SET = {
   id: 'main', school: '경은학교', year: 2026, totalStudents: 190, totalStaff: 70,
@@ -662,7 +664,7 @@ function gasCall(fn, ...args) {
 }
 
 const Store = {
-  mode: 'demo', state: 'ok', queue: [], code: '', sheetUrl: '', lastSync: null, busy: false,
+  mode: 'demo', state: 'ok', queue: [], code: '', sheetUrl: '', lastSync: null, busy: false, log: [], retryT: null, skipped: 0,
   isGas() { return typeof google !== 'undefined' && google.script && google.script.run; },
   async init() {
     if (this.isGas()) {
@@ -678,26 +680,31 @@ const Store = {
     }
   },
   async pull(first) {
-    if (this.mode !== 'gas') return;
+    if (this.mode !== 'gas') return true;
+    // 불러오는 동안 저장된 기록이 화면에서 사라지지 않도록 다시 겹쳐 그린다
+    const waiting = this.queue.slice(), from = this.log.length;
     try {
       const res = await gasCall('apiLoadAll', this.code);
       COLS.forEach(c => { DB[c] = (res.data && res.data[c]) || []; });
       this.sheetUrl = res.sheetUrl || '';
       // 아직 전송되지 않은 내 변경분을 다시 덮어씀
-      this.queue.forEach(op => this.applyLocal(op));
+      waiting.concat(this.log.slice(from)).forEach(op => this.applyLocal(op));
+      if (res.skipped && res.skipped !== this.skipped) toast(`시트에서 읽지 못한 기록 ${res.skipped}건 — json 열을 고친 적이 있는지 확인하세요`);
+      this.skipped = res.skipped || 0;
       this.lastSync = new Date(); this.state = this.queue.length ? 'pending' : 'ok';
-      if (first && !DB.settings.length) await this.seedFresh();
+      if (first && !DB.settings.length && !this.skipped) this.seedFresh();
       this.flush();
+      return true;
     } catch (e) {
       const msg = String(e && e.message || e);
       if (msg.includes('ACCESS_DENIED')) { this.state = 'locked'; throw new Error('ACCESS_DENIED'); }
-      this.state = 'err'; if (first) throw e;
+      this.state = 'err'; paintSync(); if (first) throw e;
+      return false;
     }
   },
-  async seedFresh() {
-    const set = Object.assign({}, DEFAULT_SET, { updatedAt: new Date().toISOString() });
-    this.save('settings', set);
-    this.saveMany('tasks', roadmapTasks());
+  seedFresh() { // 여러 명이 동시에 처음 열어도 먼저 저장된 설정을 덮어쓰지 않는다
+    this.saveMany('settings', [Object.assign({}, DEFAULT_SET)], true);
+    this.saveMany('tasks', roadmapTasks(), true);
   },
   applyLocal(op) {
     const arr = DB[op.col];
@@ -714,15 +721,21 @@ const Store = {
     return rec;
   },
   save(col, rec) {
+    const old = rec.id && DB[col].find(r => r.id === rec.id);
+    const base = [(old && old.updatedAt) || ''];
     this.stamp(rec);
-    const op = { t: 'save', col, rec };
+    const op = { t: 'save', col, rec, base };
     this.applyLocal(op); this.commit(op);
     return rec;
   },
-  saveMany(col, recs) {
+  saveMany(col, recs, onlyNew) {
+    const known = new Map(DB[col].map(r => [r.id, r.updatedAt]));
+    const base = recs.map(r => known.get(r.id) || '');
     recs.forEach(r => this.stamp(r));
-    const op = { t: 'many', col, recs };
-    this.applyLocal(op); this.commit(op);
+    for (let i = 0; i < recs.length; i += CHUNK) {
+      const op = { t: 'many', col, recs: recs.slice(i, i + CHUNK), base: base.slice(i, i + CHUNK), onlyNew: !!onlyNew };
+      this.applyLocal(op); this.commit(op);
+    }
   },
   remove(col, id) {
     const op = { t: 'del', col, id };
@@ -730,29 +743,40 @@ const Store = {
   },
   commit(op) {
     if (this.mode === 'demo') { this.persistDemo(); return; }
-    this.queue.push(op); LS.set(QUEUE_KEY, this.queue);
+    this.queue.push(op); this.log.push(op); LS.set(QUEUE_KEY, this.queue);
     this.state = 'pending'; paintSync(); this.flush();
   },
   persistDemo() { LS.set(DEMO_KEY, { v: 1, db: DB }); },
   async flush() {
     if (this.mode !== 'gas' || this.busy || !this.queue.length) return;
-    this.busy = true;
+    this.busy = true; clearTimeout(this.retryT);
+    let kept = 0;
     while (this.queue.length) {
       const op = this.queue[0];
       try {
         if (op.t === 'del') await gasCall('apiRemove', this.code, op.col, op.id);
         else {
           const recs = op.recs || [op.rec];
-          await gasCall('apiSaveMany', this.code, op.col, recs, recs.map(r => sheetView(op.col, r)));
+          const res = await gasCall('apiSaveMany', this.code, op.col, recs, recs.map(r => sheetView(op.col, r)), { base: op.base || [], onlyNew: !!op.onlyNew });
+          kept += (res && res.conflicts) || 0;
         }
         this.queue.shift(); LS.set(QUEUE_KEY, this.queue);
       } catch (e) {
-        this.state = 'err'; paintSync(); this.busy = false;
-        setTimeout(() => this.flush(), 15000);
+        const msg = String(e && e.message || e);
+        if (/BAD_REQUEST|TOO_LARGE/.test(msg)) { // 다시 보내도 실패할 기록은 따로 빼서 뒤의 기록이 막히지 않게 한다
+          LS.set(FAILED_KEY, LS.get(FAILED_KEY, []).concat([this.queue.shift()])); LS.set(QUEUE_KEY, this.queue);
+          toast(msg.includes('TOO_LARGE') ? '기록 1건이 너무 길어 저장하지 못했습니다. 내용을 나누어 다시 입력하세요' : '기록 1건을 저장하지 못했습니다. 관리자에게 알려 주세요');
+          continue;
+        }
+        this.busy = false;
+        if (msg.includes('ACCESS_DENIED')) { this.state = 'locked'; paintSync(); return; }
+        this.state = 'err'; paintSync();
+        this.retryT = setTimeout(() => this.flush(), 15000);
         return;
       }
     }
     this.busy = false; this.state = 'ok'; this.lastSync = new Date(); paintSync();
+    if (kept) toast(`다른 사람이 먼저 고친 기록 ${kept}건이 있어 이전 내용을 시트 ‘충돌보관’ 탭에 남겼습니다`);
   },
   resetDemo() { LS.del(DEMO_KEY); COLS.forEach(c => { DB[c] = []; }); buildSample(); this.persistDemo(); },
   clearDemo() { COLS.forEach(c => { DB[c] = []; }); DB.settings.push(Object.assign({}, DEFAULT_SET)); DB.tasks = roadmapTasks(); this.persistDemo(); }
@@ -1144,8 +1168,8 @@ function brandMark() {
 function paintSync() {
   const el = $('#sync'); if (!el) return;
   const st = Store.mode === 'demo' ? 'demo' : Store.state;
-  const lab = st === 'demo' ? '체험판' : st === 'pending' ? `저장 중 ${Store.queue.length}` : st === 'err' ? '연결 재시도 중' : `동기화 ${Store.lastSync ? pad(Store.lastSync.getHours()) + ':' + pad(Store.lastSync.getMinutes()) : ''}`;
-  el.className = 'sync ' + (st === 'pending' ? 'pending' : st === 'err' ? 'err' : '');
+  const lab = st === 'demo' ? '체험판' : st === 'pending' ? `저장 중 ${Store.queue.length}` : st === 'err' ? '연결 재시도 중' : st === 'locked' ? '접속 코드 확인 필요' : `동기화 ${Store.lastSync ? pad(Store.lastSync.getHours()) + ':' + pad(Store.lastSync.getMinutes()) : ''}`;
+  el.className = 'sync ' + (st === 'pending' ? 'pending' : st === 'err' || st === 'locked' ? 'err' : '');
   el.innerHTML = `<i></i><span>${esc(lab)}</span>${Store.mode === 'gas' ? `<button class="btn ghost sm" data-act="refresh" aria-label="새로고침">${ico('refresh')}</button>` : ''}`;
 }
 
@@ -1157,12 +1181,13 @@ function go(k, sub) {
   render(); window.scrollTo(0, 0);
 }
 function render() {
+  UI.dirty = false;
   const root = $('#root');
   const scrollY = window.scrollY;
   root.innerHTML = shell();
   const v = $('#view');
   let html = '';
-  if (Store.mode === 'demo') html += `<div class="demo-bar no-print"><b>체험판</b><span>예시 학생·교직원은 가상 자료이며, 입력한 내용은 이 브라우저에만 저장됩니다. 실제 운영은 구글 시트 연결판(설치 5분)으로 하세요.</span><button class="btn sm" data-go="guide" data-sub="install">설치 방법</button></div>`;
+  if (Store.mode === 'demo') html += `<div class="demo-bar no-print"><b>체험판</b><span>예시 학생·교직원은 가상 자료이며, 입력한 내용은 이 브라우저에만 저장됩니다. 실제 운영은 구글 시트 연결판(설치 약 15분)으로 하세요.</span><button class="btn sm" data-go="guide" data-sub="install">설치 방법</button></div>`;
   try { html += (VIEWS[UI.view] || VIEWS.home)(); } catch (e) { console.error(e); html += `<div class="empty"><b>화면을 그리는 중 문제가 생겼습니다</b>${esc(e.message)}</div>`; }
   v.innerHTML = html;
   drawCharts(v); paintSync();
@@ -1398,7 +1423,7 @@ const SEG_HANDLERS = {};
 const ACTIONS = {
   'pick-me': () => openWho(false),
   quick: () => openQuick(),
-  refresh: async () => { toast('최신 자료를 불러오는 중…'); try { await Store.pull(); rerender(); toast('최신 자료로 갱신했습니다'); } catch (e) { toast('연결 실패 — 잠시 후 다시 시도'); } },
+  refresh: async () => { toast('최신 자료를 불러오는 중…'); try { const ok = await Store.pull(); rerender(); toast(ok ? '최신 자료로 갱신했습니다' : '연결 실패 — 잠시 후 다시 시도'); } catch (e) { if (Store.state === 'locked') askCode('접속 코드가 바뀌었습니다. 새 코드를 입력하세요.'); else toast('연결 실패 — 잠시 후 다시 시도'); } },
   who: t => { const s = staffById(t.dataset.v); if (!s) return; $('#who-name').value = s.name; const r = $('#who-role'); if (r) r.value = s.role || '기타'; $$('.who-pick button').forEach(b => b.classList.toggle('on', b === t)); },
   todo: t => { const v = t.dataset.v; if (v.startsWith('dpr:')) openDpr(v.slice(4)); else if (v === 'praise') openPraise(); else if (v === 'market') openMarket(); },
   'new-bir': () => openBir(), 'new-dpr': () => openDpr(), 'new-praise': () => openPraise(), 'new-tally': () => openTally(),
@@ -1406,23 +1431,31 @@ const ACTIONS = {
 };
 
 /* ---------------- boot ---------------- */
+let booted = false;
 async function boot() {
   const root = $('#root');
   root.innerHTML = `<div style="display:grid;place-items:center;min-height:70vh;gap:10px;text-align:center;padding:24px">${brandMark()}<b>SW-PBS 운영실을 여는 중…</b><span class="muted small">구글 시트에서 자료를 불러오고 있습니다</span></div>`;
   try { await Store.init(); }
   catch (e) {
     if (String(e.message).includes('ACCESS_DENIED')) { askCode(Store.code ? '코드가 맞지 않습니다. 다시 확인해 주세요.' : ''); return; }
-    root.innerHTML = `<div class="empty" style="margin:40px 16px"><b>자료를 불러오지 못했습니다</b>${esc(e.message || e)}<br><br><button class="btn" onclick="location.reload()">다시 시도</button></div>`; return;
+    root.innerHTML = `<div class="empty" style="margin:40px 16px"><b>자료를 불러오지 못했습니다</b>${esc(String(e.message || e).includes('NOT_READY') ? '관리자가 Apps Script에서 setup을 한 번 실행해야 합니다.' : e.message || e)}<br><br><button class="btn" onclick="boot()">다시 시도</button></div>`; return;
   }
+  if (booted) { render(); return; } // 접속 코드를 다시 넣은 경우: 이벤트를 두 번 걸지 않는다
+  booted = true;
   initTip();
   document.addEventListener('click', onClick);
+  // 입력 중인 칸이 있으면 자동 새로고침을 미룬다 (화면을 다시 그리면 지워지므로)
+  const typed = e => { if (e.target.closest && e.target.closest('#view')) UI.dirty = true; };
+  document.addEventListener('input', typed); document.addEventListener('change', typed);
   window.addEventListener('resize', debounce(() => drawCharts(), 200));
   try { const h = (location.hash || '').slice(1); if (h && (VIEWS[h])) UI.view = h; } catch (e) { /* noop */ }
   render();
   if (!ME.get()) openWho(true);
   if (Store.mode === 'gas') {
-    setInterval(async () => { if (MODAL.open || document.hidden) return; try { await Store.pull(); rerender(); } catch (e) { /* 다음 주기에 재시도 */ } }, 120000);
-    document.addEventListener('visibilitychange', async () => { if (!document.hidden && !MODAL.open) { try { await Store.pull(); rerender(); } catch (e) { /* noop */ } } });
+    const idle = () => !MODAL.open && !document.hidden && !UI.dirty && Store.state !== 'locked';
+    const auto = async () => { if (!idle()) return; try { const ok = await Store.pull(); if (ok && idle()) rerender(); } catch (e) { paintSync(); } };
+    setInterval(auto, 120000);
+    document.addEventListener('visibilitychange', auto);
   }
 }
 function askCode(msg) {
@@ -1794,7 +1827,7 @@ function saveDpr(root) {
   const ci = $('.d-ci', box).checked;
   if (c.max === 0 && !ci) { toast('점수를 한 칸 이상 입력하거나 체크인을 표시하세요'); return null; }
   const rec = { id: box.dataset.id || undefined, studentId: box.dataset.dpr, date: box.dataset.date, sc, acts: $$('.d-act', box).map(i => i.value.trim()), ci, co: $('.d-co', box).checked, token: $('.d-tok', box).checked, parent: $('.d-par', box).checked, memo: $('.d-memo', box).value.trim(), total: c.total, max: c.max, pct: c.pct };
-  if (!rec.id) delete rec.id;
+  if (!rec.id) rec.id = `dpr-${rec.studentId}-${rec.date}`; // 두 사람이 동시에 새로 입력해도 한 건으로 모이게 고정 id
   Store.save('dpr', rec);
   return rec;
 }
@@ -1951,7 +1984,7 @@ function cicoWeekly(L) {
 ACTIONS['weekly-save'] = t => {
   const w = t.dataset.v; const ex = DB.weekly.find(x => x.week === w);
   const rows = cicoStudents().map(s => { const ds = DB.dpr.filter(d => d.studentId === s.id && weekStart(d.date) === w && d.pct != null); const cb = $(`.wk-v[data-sid="${s.id}"]`); return { sid: s.id, days: ds.length, avg: ds.length ? Math.round(avg(ds.map(d => d.pct))) : null, voucher: !!(cb && cb.checked) }; });
-  Store.save('weekly', Object.assign({}, ex || {}, { week: w, date: TODAY(), rows }));
+  Store.save('weekly', Object.assign({ id: `weekly-${w}` }, ex || {}, { week: w, date: TODAY(), rows }));
   toast(`주간 분석 저장 · 바우처 ${rows.filter(r => r.voucher).length}명`); rerender();
 };
 
@@ -1978,7 +2011,7 @@ function openT3Log(sid, rec) {
       const studentId = readChoice(b, 't3s'); if (!studentId) { toast('학생을 고르세요'); return false; }
       const date = val(b, '#t3-date') || TODAY();
       const ex = rec ? rec : DB.t3log.find(x => x.studentId === studentId && x.date === date);
-      Store.save('t3log', Object.assign({}, ex || {}, { studentId, date, sib: num(b, '#t3-sib'), agg: num(b, '#t3-agg'), dest: num(b, '#t3-dest'), calm: num(b, '#t3-calm'), calmMin: num(b, '#t3-min'), fct: num(b, '#t3-fct'), injury: checked(b, '#t3-inj'), memo: val(b, '#t3-memo') }));
+      Store.save('t3log', Object.assign({ id: `t3log-${studentId}-${date}` }, ex || {}, { studentId, date, sib: num(b, '#t3-sib'), agg: num(b, '#t3-agg'), dest: num(b, '#t3-dest'), calm: num(b, '#t3-calm'), calmMin: num(b, '#t3-min'), fct: num(b, '#t3-fct'), injury: checked(b, '#t3-inj'), memo: val(b, '#t3-memo') }));
       toast(checked(b, '#t3-inj') ? '부상 기록 — 보호자 소통·전담팀 공유를 확인하세요' : 'Tier 3 기록 저장'); return true;
     }
   });
@@ -2463,18 +2496,18 @@ function guidePlan() {
   <section class="card"><div class="card-h"><h3>5대 영역 예산 (총 ${won(PLAN.budgetTotal)}원)</h3><span class="sub">[표 18]</span></div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>영역</th><th>산출 기초</th><th class="r">예산액</th><th>시기</th></tr></thead><tbody>${PLAN.budget.map(b => `<tr><td><b>${b.k}. ${esc(b.name)}</b><br><span class="xs muted">${esc(b.cat)}</span></td><td class="small">${esc(b.basis)}</td><td class="r num">${won(b.amt)}</td><td class="small">${esc(b.when)}</td></tr>`).join('')}</tbody></table></div></section>`;
 }
 function guideInstall() {
-  return `<section class="card"><div class="card-h"><h3>학교 전용 주소 만들기 (관리자 1회 · 약 5분)</h3><span class="sub">무료 · 학교 구글 계정에 자료 저장</span></div>
+  return `<section class="card"><div class="card-h"><h3>학교 전용 주소 만들기 (관리자 1회 · 약 15분)</h3><span class="sub">무료 · 학교 구글 계정에 자료 저장</span></div>
     <ol class="stack" style="padding-left:20px;margin:0">
-      <li><b>구글 시트 새로 만들기</b> — 이름 예: “2026 SW-PBS 운영 데이터”. 학교(교육용) 구글 계정을 권장합니다.</li>
+      <li><b>구글 시트 새로 만들기</b> — 이름 예: “2026 SW-PBS 운영 데이터”. 학교 공용(부서) 구글 계정을 권장합니다. 만든 계정이 없어지면 웹앱도 멈춥니다.</li>
       <li><b>확장 프로그램 → Apps Script</b>를 엽니다.</li>
       <li>기본 <code>Code.gs</code> 내용을 지우고 GitHub 저장소의 <code>gas/Code.gs</code>를 붙여넣습니다.</li>
       <li>왼쪽 <b>＋ → HTML</b>로 파일 이름을 <code>Index</code>로 만들고 <code>gas/Index.html</code> 전체를 붙여넣습니다.</li>
       <li>위쪽 함수 선택에서 <code>setup</code>을 고르고 <b>실행</b> → 권한 허용 (시트 탭 21개가 자동 생성).</li>
-      <li><b>배포 → 새 배포 → 웹 앱</b>: 실행 사용자 <b>나</b>, 액세스 권한 <b>학교 도메인 사용자</b>(또는 Google 계정이 있는 모든 사용자) → 배포.</li>
-      <li>나온 <b>웹 앱 URL</b>을 계획서와 함께 교직원 메신저로 공유합니다. 끝.</li>
+      <li><b>배포 → 새 배포 → 웹 앱</b>: 실행 사용자 <b>나</b>, 액세스 권한 <b>학교 도메인 내 모든 사용자</b> → 배포. 학생 자료이므로 ‘모든 사용자’는 고르지 않습니다.</li>
+      <li>나온 <b>웹 앱 URL</b>을 계획서와 함께 교직원 메신저로 공유합니다. 시트 자체는 공유하지 않습니다. 자세한 순서와 배포 후 확인 목록은 저장소의 README에 있습니다.</li>
     </ol>
-    <div class="alert info" style="margin-top:14px"><span class="ic">i</span><div><b>접속 코드 (선택)</b><div class="why">Apps Script → 프로젝트 설정 → 스크립트 속성에 <code>ACCESS_CODE</code>를 추가하면, 처음 접속할 때 코드를 물어봅니다.</div></div><span></span></div>
-    <div class="alert info" style="margin-top:8px"><span class="ic">i</span><div><b>업데이트</b><div class="why">Index.html을 새 버전으로 바꾼 뒤 배포 → 배포 관리 → 수정 → 새 버전. 주소는 그대로 유지됩니다. 자료는 시트에 남습니다.</div></div><span></span></div></section>
+    <div class="alert info" style="margin-top:14px"><span class="ic">i</span><div><b>접속 코드 (권장)</b><div class="why">Apps Script → 프로젝트 설정 → 스크립트 속성에 <code>ACCESS_CODE</code>를 추가하면, 처음 접속할 때 코드를 물어봅니다.</div></div><span></span></div>
+    <div class="alert info" style="margin-top:8px"><span class="ic">i</span><div><b>업데이트</b><div class="why">Code.gs와 Index.html을 둘 다 새 버전으로 바꾼 뒤 배포 → 배포 관리 → 수정 → 새 버전. 주소는 그대로 유지됩니다. 자료는 시트에 남습니다.</div></div><span></span></div></section>
   <section class="card"><div class="card-h"><h3>첫 설정 체크리스트</h3></div><ol style="margin:0;padding-left:20px" class="ink2"><li>설정 → 학교 정보 (전교생 수·교직원 수·방학·핫라인)</li><li>설정 → 교직원 명단 붙여넣기 (멘토·리더십팀 표시)</li><li>설정 → 학생 명단 붙여넣기 (학급·의사소통군)</li><li>CICO → 선별·등록 / Tier 3 → 대상 지정</li><li>로드맵 2월 과업 체크 · 성과 → 3월 TFI 기초선</li></ol></section>`;
 }
 

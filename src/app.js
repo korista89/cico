@@ -56,8 +56,8 @@ function brandMark() {
 function paintSync() {
   const el = $('#sync'); if (!el) return;
   const st = Store.mode === 'demo' ? 'demo' : Store.state;
-  const lab = st === 'demo' ? '체험판' : st === 'pending' ? `저장 중 ${Store.queue.length}` : st === 'err' ? '연결 재시도 중' : `동기화 ${Store.lastSync ? pad(Store.lastSync.getHours()) + ':' + pad(Store.lastSync.getMinutes()) : ''}`;
-  el.className = 'sync ' + (st === 'pending' ? 'pending' : st === 'err' ? 'err' : '');
+  const lab = st === 'demo' ? '체험판' : st === 'pending' ? `저장 중 ${Store.queue.length}` : st === 'err' ? '연결 재시도 중' : st === 'locked' ? '접속 코드 확인 필요' : `동기화 ${Store.lastSync ? pad(Store.lastSync.getHours()) + ':' + pad(Store.lastSync.getMinutes()) : ''}`;
+  el.className = 'sync ' + (st === 'pending' ? 'pending' : st === 'err' || st === 'locked' ? 'err' : '');
   el.innerHTML = `<i></i><span>${esc(lab)}</span>${Store.mode === 'gas' ? `<button class="btn ghost sm" data-act="refresh" aria-label="새로고침">${ico('refresh')}</button>` : ''}`;
 }
 
@@ -69,12 +69,13 @@ function go(k, sub) {
   render(); window.scrollTo(0, 0);
 }
 function render() {
+  UI.dirty = false;
   const root = $('#root');
   const scrollY = window.scrollY;
   root.innerHTML = shell();
   const v = $('#view');
   let html = '';
-  if (Store.mode === 'demo') html += `<div class="demo-bar no-print"><b>체험판</b><span>예시 학생·교직원은 가상 자료이며, 입력한 내용은 이 브라우저에만 저장됩니다. 실제 운영은 구글 시트 연결판(설치 5분)으로 하세요.</span><button class="btn sm" data-go="guide" data-sub="install">설치 방법</button></div>`;
+  if (Store.mode === 'demo') html += `<div class="demo-bar no-print"><b>체험판</b><span>예시 학생·교직원은 가상 자료이며, 입력한 내용은 이 브라우저에만 저장됩니다. 실제 운영은 구글 시트 연결판(설치 약 15분)으로 하세요.</span><button class="btn sm" data-go="guide" data-sub="install">설치 방법</button></div>`;
   try { html += (VIEWS[UI.view] || VIEWS.home)(); } catch (e) { console.error(e); html += `<div class="empty"><b>화면을 그리는 중 문제가 생겼습니다</b>${esc(e.message)}</div>`; }
   v.innerHTML = html;
   drawCharts(v); paintSync();
@@ -310,7 +311,7 @@ const SEG_HANDLERS = {};
 const ACTIONS = {
   'pick-me': () => openWho(false),
   quick: () => openQuick(),
-  refresh: async () => { toast('최신 자료를 불러오는 중…'); try { await Store.pull(); rerender(); toast('최신 자료로 갱신했습니다'); } catch (e) { toast('연결 실패 — 잠시 후 다시 시도'); } },
+  refresh: async () => { toast('최신 자료를 불러오는 중…'); try { const ok = await Store.pull(); rerender(); toast(ok ? '최신 자료로 갱신했습니다' : '연결 실패 — 잠시 후 다시 시도'); } catch (e) { if (Store.state === 'locked') askCode('접속 코드가 바뀌었습니다. 새 코드를 입력하세요.'); else toast('연결 실패 — 잠시 후 다시 시도'); } },
   who: t => { const s = staffById(t.dataset.v); if (!s) return; $('#who-name').value = s.name; const r = $('#who-role'); if (r) r.value = s.role || '기타'; $$('.who-pick button').forEach(b => b.classList.toggle('on', b === t)); },
   todo: t => { const v = t.dataset.v; if (v.startsWith('dpr:')) openDpr(v.slice(4)); else if (v === 'praise') openPraise(); else if (v === 'market') openMarket(); },
   'new-bir': () => openBir(), 'new-dpr': () => openDpr(), 'new-praise': () => openPraise(), 'new-tally': () => openTally(),
@@ -318,23 +319,31 @@ const ACTIONS = {
 };
 
 /* ---------------- boot ---------------- */
+let booted = false;
 async function boot() {
   const root = $('#root');
   root.innerHTML = `<div style="display:grid;place-items:center;min-height:70vh;gap:10px;text-align:center;padding:24px">${brandMark()}<b>SW-PBS 운영실을 여는 중…</b><span class="muted small">구글 시트에서 자료를 불러오고 있습니다</span></div>`;
   try { await Store.init(); }
   catch (e) {
     if (String(e.message).includes('ACCESS_DENIED')) { askCode(Store.code ? '코드가 맞지 않습니다. 다시 확인해 주세요.' : ''); return; }
-    root.innerHTML = `<div class="empty" style="margin:40px 16px"><b>자료를 불러오지 못했습니다</b>${esc(e.message || e)}<br><br><button class="btn" onclick="location.reload()">다시 시도</button></div>`; return;
+    root.innerHTML = `<div class="empty" style="margin:40px 16px"><b>자료를 불러오지 못했습니다</b>${esc(String(e.message || e).includes('NOT_READY') ? '관리자가 Apps Script에서 setup을 한 번 실행해야 합니다.' : e.message || e)}<br><br><button class="btn" onclick="boot()">다시 시도</button></div>`; return;
   }
+  if (booted) { render(); return; } // 접속 코드를 다시 넣은 경우: 이벤트를 두 번 걸지 않는다
+  booted = true;
   initTip();
   document.addEventListener('click', onClick);
+  // 입력 중인 칸이 있으면 자동 새로고침을 미룬다 (화면을 다시 그리면 지워지므로)
+  const typed = e => { if (e.target.closest && e.target.closest('#view')) UI.dirty = true; };
+  document.addEventListener('input', typed); document.addEventListener('change', typed);
   window.addEventListener('resize', debounce(() => drawCharts(), 200));
   try { const h = (location.hash || '').slice(1); if (h && (VIEWS[h])) UI.view = h; } catch (e) { /* noop */ }
   render();
   if (!ME.get()) openWho(true);
   if (Store.mode === 'gas') {
-    setInterval(async () => { if (MODAL.open || document.hidden) return; try { await Store.pull(); rerender(); } catch (e) { /* 다음 주기에 재시도 */ } }, 120000);
-    document.addEventListener('visibilitychange', async () => { if (!document.hidden && !MODAL.open) { try { await Store.pull(); rerender(); } catch (e) { /* noop */ } } });
+    const idle = () => !MODAL.open && !document.hidden && !UI.dirty && Store.state !== 'locked';
+    const auto = async () => { if (!idle()) return; try { const ok = await Store.pull(); if (ok && idle()) rerender(); } catch (e) { paintSync(); } };
+    setInterval(auto, 120000);
+    document.addEventListener('visibilitychange', auto);
   }
 }
 function askCode(msg) {
