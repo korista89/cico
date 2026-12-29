@@ -21,7 +21,7 @@ function openT3Log(sid, rec) {
       const studentId = readChoice(b, 't3s'); if (!studentId) { toast('학생을 고르세요'); return false; }
       const date = val(b, '#t3-date') || TODAY();
       const ex = rec ? rec : DB.t3log.find(x => x.studentId === studentId && x.date === date);
-      Store.save('t3log', Object.assign({}, ex || {}, { studentId, date, sib: num(b, '#t3-sib'), agg: num(b, '#t3-agg'), dest: num(b, '#t3-dest'), calm: num(b, '#t3-calm'), calmMin: num(b, '#t3-min'), fct: num(b, '#t3-fct'), injury: checked(b, '#t3-inj'), memo: val(b, '#t3-memo') }));
+      Store.save('t3log', Object.assign({ id: `t3log-${studentId}-${date}` }, ex || {}, { studentId, date, sib: num(b, '#t3-sib'), agg: num(b, '#t3-agg'), dest: num(b, '#t3-dest'), calm: num(b, '#t3-calm'), calmMin: num(b, '#t3-min'), fct: num(b, '#t3-fct'), injury: checked(b, '#t3-inj'), memo: val(b, '#t3-memo') }));
       toast(checked(b, '#t3-inj') ? '부상 기록 — 보호자 소통·전담팀 공유를 확인하세요' : 'Tier 3 기록 저장'); return true;
     }
   });

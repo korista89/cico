@@ -182,18 +182,18 @@ function guidePlan() {
   <section class="card"><div class="card-h"><h3>5대 영역 예산 (총 ${won(PLAN.budgetTotal)}원)</h3><span class="sub">[표 18]</span></div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>영역</th><th>산출 기초</th><th class="r">예산액</th><th>시기</th></tr></thead><tbody>${PLAN.budget.map(b => `<tr><td><b>${b.k}. ${esc(b.name)}</b><br><span class="xs muted">${esc(b.cat)}</span></td><td class="small">${esc(b.basis)}</td><td class="r num">${won(b.amt)}</td><td class="small">${esc(b.when)}</td></tr>`).join('')}</tbody></table></div></section>`;
 }
 function guideInstall() {
-  return `<section class="card"><div class="card-h"><h3>학교 전용 주소 만들기 (관리자 1회 · 약 5분)</h3><span class="sub">무료 · 학교 구글 계정에 자료 저장</span></div>
+  return `<section class="card"><div class="card-h"><h3>학교 전용 주소 만들기 (관리자 1회 · 약 15분)</h3><span class="sub">무료 · 학교 구글 계정에 자료 저장</span></div>
     <ol class="stack" style="padding-left:20px;margin:0">
-      <li><b>구글 시트 새로 만들기</b> — 이름 예: “2026 SW-PBS 운영 데이터”. 학교(교육용) 구글 계정을 권장합니다.</li>
+      <li><b>구글 시트 새로 만들기</b> — 이름 예: “2026 SW-PBS 운영 데이터”. 학교 공용(부서) 구글 계정을 권장합니다. 만든 계정이 없어지면 웹앱도 멈춥니다.</li>
       <li><b>확장 프로그램 → Apps Script</b>를 엽니다.</li>
       <li>기본 <code>Code.gs</code> 내용을 지우고 GitHub 저장소의 <code>gas/Code.gs</code>를 붙여넣습니다.</li>
       <li>왼쪽 <b>＋ → HTML</b>로 파일 이름을 <code>Index</code>로 만들고 <code>gas/Index.html</code> 전체를 붙여넣습니다.</li>
       <li>위쪽 함수 선택에서 <code>setup</code>을 고르고 <b>실행</b> → 권한 허용 (시트 탭 21개가 자동 생성).</li>
-      <li><b>배포 → 새 배포 → 웹 앱</b>: 실행 사용자 <b>나</b>, 액세스 권한 <b>학교 도메인 사용자</b>(또는 Google 계정이 있는 모든 사용자) → 배포.</li>
-      <li>나온 <b>웹 앱 URL</b>을 계획서와 함께 교직원 메신저로 공유합니다. 끝.</li>
+      <li><b>배포 → 새 배포 → 웹 앱</b>: 실행 사용자 <b>나</b>, 액세스 권한 <b>학교 도메인 내 모든 사용자</b> → 배포. 학생 자료이므로 ‘모든 사용자’는 고르지 않습니다.</li>
+      <li>나온 <b>웹 앱 URL</b>을 계획서와 함께 교직원 메신저로 공유합니다. 시트 자체는 공유하지 않습니다. 자세한 순서와 배포 후 확인 목록은 저장소의 README에 있습니다.</li>
     </ol>
-    <div class="alert info" style="margin-top:14px"><span class="ic">i</span><div><b>접속 코드 (선택)</b><div class="why">Apps Script → 프로젝트 설정 → 스크립트 속성에 <code>ACCESS_CODE</code>를 추가하면, 처음 접속할 때 코드를 물어봅니다.</div></div><span></span></div>
-    <div class="alert info" style="margin-top:8px"><span class="ic">i</span><div><b>업데이트</b><div class="why">Index.html을 새 버전으로 바꾼 뒤 배포 → 배포 관리 → 수정 → 새 버전. 주소는 그대로 유지됩니다. 자료는 시트에 남습니다.</div></div><span></span></div></section>
+    <div class="alert info" style="margin-top:14px"><span class="ic">i</span><div><b>접속 코드 (권장)</b><div class="why">Apps Script → 프로젝트 설정 → 스크립트 속성에 <code>ACCESS_CODE</code>를 추가하면, 처음 접속할 때 코드를 물어봅니다.</div></div><span></span></div>
+    <div class="alert info" style="margin-top:8px"><span class="ic">i</span><div><b>업데이트</b><div class="why">Code.gs와 Index.html을 둘 다 새 버전으로 바꾼 뒤 배포 → 배포 관리 → 수정 → 새 버전. 주소는 그대로 유지됩니다. 자료는 시트에 남습니다.</div></div><span></span></div></section>
   <section class="card"><div class="card-h"><h3>첫 설정 체크리스트</h3></div><ol style="margin:0;padding-left:20px" class="ink2"><li>설정 → 학교 정보 (전교생 수·교직원 수·방학·핫라인)</li><li>설정 → 교직원 명단 붙여넣기 (멘토·리더십팀 표시)</li><li>설정 → 학생 명단 붙여넣기 (학급·의사소통군)</li><li>CICO → 선별·등록 / Tier 3 → 대상 지정</li><li>로드맵 2월 과업 체크 · 성과 → 3월 TFI 기초선</li></ol></section>`;
 }
 

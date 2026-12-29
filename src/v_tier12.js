@@ -215,7 +215,7 @@ function saveDpr(root) {
   const ci = $('.d-ci', box).checked;
   if (c.max === 0 && !ci) { toast('점수를 한 칸 이상 입력하거나 체크인을 표시하세요'); return null; }
   const rec = { id: box.dataset.id || undefined, studentId: box.dataset.dpr, date: box.dataset.date, sc, acts: $$('.d-act', box).map(i => i.value.trim()), ci, co: $('.d-co', box).checked, token: $('.d-tok', box).checked, parent: $('.d-par', box).checked, memo: $('.d-memo', box).value.trim(), total: c.total, max: c.max, pct: c.pct };
-  if (!rec.id) delete rec.id;
+  if (!rec.id) rec.id = `dpr-${rec.studentId}-${rec.date}`; // 두 사람이 동시에 새로 입력해도 한 건으로 모이게 고정 id
   Store.save('dpr', rec);
   return rec;
 }
@@ -372,6 +372,6 @@ function cicoWeekly(L) {
 ACTIONS['weekly-save'] = t => {
   const w = t.dataset.v; const ex = DB.weekly.find(x => x.week === w);
   const rows = cicoStudents().map(s => { const ds = DB.dpr.filter(d => d.studentId === s.id && weekStart(d.date) === w && d.pct != null); const cb = $(`.wk-v[data-sid="${s.id}"]`); return { sid: s.id, days: ds.length, avg: ds.length ? Math.round(avg(ds.map(d => d.pct))) : null, voucher: !!(cb && cb.checked) }; });
-  Store.save('weekly', Object.assign({}, ex || {}, { week: w, date: TODAY(), rows }));
+  Store.save('weekly', Object.assign({ id: `weekly-${w}` }, ex || {}, { week: w, date: TODAY(), rows }));
   toast(`주간 분석 저장 · 바우처 ${rows.filter(r => r.voucher).length}명`); rerender();
 };

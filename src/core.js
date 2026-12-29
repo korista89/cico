@@ -30,9 +30,10 @@ const countBy = (arr, f) => { const m = {}; arr.forEach(x => { [].concat(f(x)).f
 const sortedEntries = m => Object.entries(m).sort((a, b) => b[1] - a[1]);
 const groupBy = (arr, f) => { const m = {}; arr.forEach(x => { const k = f(x); (m[k] = m[k] || []).push(x); }); return m; };
 const LS = {
-  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 저장소 차단 시 무시 */ } },
-  del(k) { try { localStorage.removeItem(k); } catch (e) { /* noop */ } }
+  mem: {}, // 브라우저가 저장소를 막은 경우(시크릿 창·쿠키 차단) 창을 닫을 때까지만 기억
+  get(k, d) { if (k in this.mem) return this.mem[k]; try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); delete this.mem[k]; } catch (e) { this.mem[k] = v; } },
+  del(k) { delete this.mem[k]; try { localStorage.removeItem(k); } catch (e) { /* noop */ } }
 };
 
 /* ---------------- icons ---------------- */
@@ -70,7 +71,8 @@ const ico = (k, cls = '') => `<svg class="${cls}" viewBox="0 0 24 24" fill="none
 /* ---------------- data store ---------------- */
 const COLS = ['settings', 'staff', 'students', 'bir', 'dpr', 't3log', 't3plan', 'consult', 'praise', 'obs', 'teach', 'market', 'meeting', 'tasks', 'fidelity', 'etlp', 'coaching', 'requests', 'kudos', 'budget', 'weekly'];
 const DB = {}; COLS.forEach(c => { DB[c] = []; });
-const DEMO_KEY = 'pbs-demo-v1', QUEUE_KEY = 'pbs-queue-v1', ME_KEY = 'pbs-me-v1', CODE_KEY = 'pbs-code-v1';
+const DEMO_KEY = 'pbs-demo-v1', QUEUE_KEY = 'pbs-queue-v1', ME_KEY = 'pbs-me-v1', CODE_KEY = 'pbs-code-v1', FAILED_KEY = 'pbs-failed-v1';
+const CHUNK = 200; // 한 번에 보내는 기록 수 (대량 복원 시 6분 실행 제한 대비)
 
 const DEFAULT_SET = {
   id: 'main', school: '경은학교', year: 2026, totalStudents: 190, totalStaff: 70,
@@ -86,7 +88,7 @@ function gasCall(fn, ...args) {
 }
 
 const Store = {
-  mode: 'demo', state: 'ok', queue: [], code: '', sheetUrl: '', lastSync: null, busy: false,
+  mode: 'demo', state: 'ok', queue: [], code: '', sheetUrl: '', lastSync: null, busy: false, log: [], retryT: null, skipped: 0,
   isGas() { return typeof google !== 'undefined' && google.script && google.script.run; },
   async init() {
     if (this.isGas()) {
@@ -102,26 +104,31 @@ const Store = {
     }
   },
   async pull(first) {
-    if (this.mode !== 'gas') return;
+    if (this.mode !== 'gas') return true;
+    // 불러오는 동안 저장된 기록이 화면에서 사라지지 않도록 다시 겹쳐 그린다
+    const waiting = this.queue.slice(), from = this.log.length;
     try {
       const res = await gasCall('apiLoadAll', this.code);
       COLS.forEach(c => { DB[c] = (res.data && res.data[c]) || []; });
       this.sheetUrl = res.sheetUrl || '';
       // 아직 전송되지 않은 내 변경분을 다시 덮어씀
-      this.queue.forEach(op => this.applyLocal(op));
+      waiting.concat(this.log.slice(from)).forEach(op => this.applyLocal(op));
+      if (res.skipped && res.skipped !== this.skipped) toast(`시트에서 읽지 못한 기록 ${res.skipped}건 — json 열을 고친 적이 있는지 확인하세요`);
+      this.skipped = res.skipped || 0;
       this.lastSync = new Date(); this.state = this.queue.length ? 'pending' : 'ok';
-      if (first && !DB.settings.length) await this.seedFresh();
+      if (first && !DB.settings.length && !this.skipped) this.seedFresh();
       this.flush();
+      return true;
     } catch (e) {
       const msg = String(e && e.message || e);
       if (msg.includes('ACCESS_DENIED')) { this.state = 'locked'; throw new Error('ACCESS_DENIED'); }
-      this.state = 'err'; if (first) throw e;
+      this.state = 'err'; paintSync(); if (first) throw e;
+      return false;
     }
   },
-  async seedFresh() {
-    const set = Object.assign({}, DEFAULT_SET, { updatedAt: new Date().toISOString() });
-    this.save('settings', set);
-    this.saveMany('tasks', roadmapTasks());
+  seedFresh() { // 여러 명이 동시에 처음 열어도 먼저 저장된 설정을 덮어쓰지 않는다
+    this.saveMany('settings', [Object.assign({}, DEFAULT_SET)], true);
+    this.saveMany('tasks', roadmapTasks(), true);
   },
   applyLocal(op) {
     const arr = DB[op.col];
@@ -138,15 +145,21 @@ const Store = {
     return rec;
   },
   save(col, rec) {
+    const old = rec.id && DB[col].find(r => r.id === rec.id);
+    const base = [(old && old.updatedAt) || ''];
     this.stamp(rec);
-    const op = { t: 'save', col, rec };
+    const op = { t: 'save', col, rec, base };
     this.applyLocal(op); this.commit(op);
     return rec;
   },
-  saveMany(col, recs) {
+  saveMany(col, recs, onlyNew) {
+    const known = new Map(DB[col].map(r => [r.id, r.updatedAt]));
+    const base = recs.map(r => known.get(r.id) || '');
     recs.forEach(r => this.stamp(r));
-    const op = { t: 'many', col, recs };
-    this.applyLocal(op); this.commit(op);
+    for (let i = 0; i < recs.length; i += CHUNK) {
+      const op = { t: 'many', col, recs: recs.slice(i, i + CHUNK), base: base.slice(i, i + CHUNK), onlyNew: !!onlyNew };
+      this.applyLocal(op); this.commit(op);
+    }
   },
   remove(col, id) {
     const op = { t: 'del', col, id };
@@ -154,29 +167,40 @@ const Store = {
   },
   commit(op) {
     if (this.mode === 'demo') { this.persistDemo(); return; }
-    this.queue.push(op); LS.set(QUEUE_KEY, this.queue);
+    this.queue.push(op); this.log.push(op); LS.set(QUEUE_KEY, this.queue);
     this.state = 'pending'; paintSync(); this.flush();
   },
   persistDemo() { LS.set(DEMO_KEY, { v: 1, db: DB }); },
   async flush() {
     if (this.mode !== 'gas' || this.busy || !this.queue.length) return;
-    this.busy = true;
+    this.busy = true; clearTimeout(this.retryT);
+    let kept = 0;
     while (this.queue.length) {
       const op = this.queue[0];
       try {
         if (op.t === 'del') await gasCall('apiRemove', this.code, op.col, op.id);
         else {
           const recs = op.recs || [op.rec];
-          await gasCall('apiSaveMany', this.code, op.col, recs, recs.map(r => sheetView(op.col, r)));
+          const res = await gasCall('apiSaveMany', this.code, op.col, recs, recs.map(r => sheetView(op.col, r)), { base: op.base || [], onlyNew: !!op.onlyNew });
+          kept += (res && res.conflicts) || 0;
         }
         this.queue.shift(); LS.set(QUEUE_KEY, this.queue);
       } catch (e) {
-        this.state = 'err'; paintSync(); this.busy = false;
-        setTimeout(() => this.flush(), 15000);
+        const msg = String(e && e.message || e);
+        if (/BAD_REQUEST|TOO_LARGE/.test(msg)) { // 다시 보내도 실패할 기록은 따로 빼서 뒤의 기록이 막히지 않게 한다
+          LS.set(FAILED_KEY, LS.get(FAILED_KEY, []).concat([this.queue.shift()])); LS.set(QUEUE_KEY, this.queue);
+          toast(msg.includes('TOO_LARGE') ? '기록 1건이 너무 길어 저장하지 못했습니다. 내용을 나누어 다시 입력하세요' : '기록 1건을 저장하지 못했습니다. 관리자에게 알려 주세요');
+          continue;
+        }
+        this.busy = false;
+        if (msg.includes('ACCESS_DENIED')) { this.state = 'locked'; paintSync(); return; }
+        this.state = 'err'; paintSync();
+        this.retryT = setTimeout(() => this.flush(), 15000);
         return;
       }
     }
     this.busy = false; this.state = 'ok'; this.lastSync = new Date(); paintSync();
+    if (kept) toast(`다른 사람이 먼저 고친 기록 ${kept}건이 있어 이전 내용을 시트 ‘충돌보관’ 탭에 남겼습니다`);
   },
   resetDemo() { LS.del(DEMO_KEY); COLS.forEach(c => { DB[c] = []; }); buildSample(); this.persistDemo(); },
   clearDemo() { COLS.forEach(c => { DB[c] = []; }); DB.settings.push(Object.assign({}, DEFAULT_SET)); DB.tasks = roadmapTasks(); this.persistDemo(); }
